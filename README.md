@@ -1,5 +1,28 @@
 # WebGPU PCB Interactive Placer — MVP
 
+## DreamPlace 后台与多层预览
+
+现在包含两个互补的计算路径：
+
+- 浏览器 WebGPU 持续做低延迟预览。所有物理层在同一批 dispatch 中更新；网络 HPWL 可以跨层，实体重叠只在同层产生排斥力。
+- `server.py` 提供异步 DreamPlace 任务 API。官方 DreamPlace 在后台完成全局布局后，浏览器会直接把结果写回 GPU buffer。
+
+启动前先准备并编译[官方 DREAMPlace](https://github.com/limbo018/DREAMPlace)，然后设置环境变量：
+
+```powershell
+$env:DREAMPLACE_ROOT = 'C:\path\to\DREAMPlace'
+$env:DREAMPLACE_COMMAND = 'python scripts/dreamplace_runner.py --input {input} --output {output}'
+python server.py
+```
+
+也可以把 `DREAMPLACE_COMMAND` 指向远端调度器或自定义容器 runner。runner 输入为 `{design, options}` JSON，输出必须为：
+
+```json
+{"placement":[{"id":0,"x":12.3,"y":45.6,"rotation":0,"layer":0}]}
+```
+
+内置 `scripts/dreamplace_runner.py` 会把每个物理层转换成一个 Bookshelf case；其他层器件在该 case 中作为 fixed terminals，从而保留跨层网络约束，又不会制造层间假碰撞。`parallel_layers` 可控制后台同时运行的层数，默认 1，以避免多个 DreamPlace 进程争抢显存。
+
 这是一个**可直接在浏览器运行**的交互式 PCB placement 原型。目标不是替代 KiCad，而是验证：在 2k–10k footprint 规模下，能否把 placement 的高频内循环放进 WebGPU，做到工程师拖动元件时持续局部重排。
 
 ## 当前实现
@@ -10,7 +33,10 @@
 - 解析：
   - footprint 位置 / 旋转 / F.Cu/B.Cu / locked
   - pad 局部坐标、尺寸、net
-  - Edge.Cuts 的板框 AABB
+  - Edge.Cuts 的实际多边形板框（含圆弧细分、孔洞和多轮廓）
+- 直接读取本地 ODB++ `.tgz` / `.tar.gz` / `.tar`
+  - 浏览器内完成 gzip + TAR 解包，不需要上传或后端转换
+  - 解析 step profile 实际多边形、顶/底 component layer、元件 pin 与 net
 - WebGPU 全 GPU-resident placement state
 - **pin-center HPWL**
   - 每个 net 的 `minX/maxX/minY/maxY` 由 WGSL `atomicMin/atomicMax` 生成
@@ -19,7 +45,7 @@
   - footprint center 写入 GPU grid bucket
   - 每个 footprint 只扫描空间邻域 bucket
   - narrow phase 使用旋转后 AABB overlap
-- Board boundary penalty
+- GPU 多边形 board boundary penalty（奇偶填充规则支持孔洞和多轮廓）
 - WebGPU instanced rendering：
   - footprint
   - pad
@@ -56,6 +82,8 @@ http://localhost:8000
 - Chrome / Edge 新版本
 - Windows + NVIDIA 驱动开启硬件加速
 - 浏览器设置中确认 WebGPU 可用
+
+ODB++ 文件可直接选择 `.tgz`、`.tar.gz` 或未压缩的 `.tar` job archive。导入器会选择包含 `eda/data` 的 step，并从该 step 的 `profile` 和 component layers 建立与 KiCad 导入相同的 placement 数据模型。
 
 页面右上角会显示 `WebGPU ✓`。如果 WGSL 编译或设备创建失败，错误会直接显示在画布上。
 
@@ -122,10 +150,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\download-benchmarks.ps1
 - 不读取/优化现有 tracks、vias
 - 不跑 KiCad DRC
 - 不做 differential pair / impedance / SI / PI
-- board boundary 当前使用 Edge.Cuts **AABB**，还不是完整 polygon + holes
 - overlap 当前用 footprint 图形/pad 推导出的矩形 envelope，并做 rotated-AABB；还不是 courtyard polygon SAT
 - B.Cu footprint 的镜像处理是简化近似
 - 不直接回写 `.kicad_pcb`，只导出 JSON
+- 不直接回写 ODB++ archive；ODB++ package 外形目前由元件 pin envelope 近似
 - HPWL bbox 是精确 pin-center bbox；**优化梯度是近似 subgradient**，不是完整 smooth analytical placer
 
 这些限制是故意的：第一阶段先回答最关键的问题——**2k–10k footprint 的 placement inner loop 能不能在你的 GPU 上稳定达到 ≥5 FPS。**
@@ -134,11 +162,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\download-benchmarks.ps1
 
 如果真实 laptop board 跑下来有余量，下一版优先加：
 
-1. Edge.Cuts polygon / holes 的 signed-distance boundary
-2. F.CrtYd/B.CrtYd polygon collision
-3. footprint group / connector-edge / keepout constraints
-4. active-net / active-component 局部优化，而不是每帧全板更新
-5. coarse routing-congestion grid
-6. 松手后的更深 refinement
-7. 写回 KiCad placement
-
+1. F.CrtYd/B.CrtYd polygon collision
+2. footprint group / connector-edge / keepout constraints
+3. active-net / active-component 局部优化，而不是每帧全板更新
+4. coarse routing-congestion grid
+5. 松手后的更深 refinement
+6. 写回 KiCad placement

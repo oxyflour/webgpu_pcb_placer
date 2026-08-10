@@ -15,7 +15,7 @@ struct Footprint {
   flags: u32,
   firstPad: u32,
   padCount: u32,
-  side: i32,
+  layer: i32,
   _pad0: u32,
 };
 struct Pad {
@@ -51,6 +51,7 @@ struct Metrics {
 @group(0) @binding(5) var<storage, read_write> forces: array<vec2<f32>>;
 @group(0) @binding(6) var<storage, read_write> metrics: Metrics;
 @group(0) @binding(7) var<uniform> params: Params;
+@group(0) @binding(8) var<storage, read> boardEdges: array<vec4<f32>>;
 
 const INVALID_NET: u32 = 0xffffffffu;
 const BIG: i32 = 2000000000;
@@ -78,8 +79,9 @@ fn gridXY(p: vec2<f32>) -> vec2<i32> {
     clamp(gy, 0, max(0, i32(params.grid.y)-1))
   );
 }
-fn gridIndex(g: vec2<i32>) -> u32 {
-  return u32(g.y) * params.grid.x + u32(g.x);
+fn gridIndex(g: vec2<i32>, layer: i32) -> u32 {
+  let plane = params.grid.x * params.grid.y;
+  return u32(max(layer, 0)) * plane + u32(g.y) * params.grid.x + u32(g.x);
 }
 
 // Stable, opposite directions for coincident pairs. Without this, every
@@ -131,8 +133,9 @@ fn buildNetBBox(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn binFootprints(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x;
   if (i >= params.counts.x) { return; }
-  let g = gridXY(fps[i].pos);
-  let cell = gridIndex(g);
+  let f = fps[i];
+  let g = gridXY(f.pos);
+  let cell = gridIndex(g, f.layer);
   let slot = atomicAdd(&gridCounts[cell], 1u);
   if (slot < params.grid.w) {
     gridItems[cell*params.grid.w + slot] = i;
@@ -188,12 +191,15 @@ fn calcForces(@builtin(global_invocation_id) gid: vec3<u32>) {
       for (var gx=-r; gx<=r; gx=gx+1) {
         let cx = g0.x + gx;
         if (cx < 0 || cx >= i32(params.grid.x)) { continue; }
-        let cell = u32(cy)*params.grid.x + u32(cx);
+        let cell = u32(max(f.layer,0))*params.grid.x*params.grid.y + u32(cy)*params.grid.x + u32(cx);
         let n = min(atomicLoad(&gridCounts[cell]), params.grid.w);
         for (var q=0u; q<n; q=q+1u) {
           let j = gridItems[cell*params.grid.w + q];
           if (j == i || j >= params.counts.x) { continue; }
           let fj = fps[j];
+          // Copper/assembly layers share nets, but only bodies on the same
+          // physical layer can collide. All layers are dispatched together.
+          if (fj.layer != f.layer) { continue; }
           let hj = rotatedHalf(fj);
           let d = f.pos - fj.pos;
           let dist2 = dot(d, d);
@@ -226,16 +232,31 @@ fn calcForces(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  // Board AABB boundary force. Polygon/holes are deliberately a later layer.
-  let h = rotatedHalf(f);
-  let left = (params.boardMin.x + h.x + params.view.w) - f.pos.x;
-  let right = f.pos.x - (params.boardMax.x - h.x - params.view.w);
-  let top = (params.boardMin.y + h.y + params.view.w) - f.pos.y;
-  let bottom = f.pos.y - (params.boardMax.y - h.y - params.view.w);
-  if (left > 0.0) { force.x += left*params.weights.z; }
-  if (right > 0.0) { force.x -= right*params.weights.z; }
-  if (top > 0.0) { force.y += top*params.weights.z; }
-  if (bottom > 0.0) { force.y -= bottom*params.weights.z; }
+  // True polygon boundary. Even/odd crossings support holes and disjoint outlines.
+  let edgeCount = u32(params.misc.x);
+  if (edgeCount > 0u && params.weights.z > 0.0) {
+    var inside = false;
+    var bestD2 = 3.402823e+38;
+    var nearest = f.pos;
+    for (var ei=0u; ei<edgeCount; ei=ei+1u) {
+      let edge = boardEdges[ei]; let a=edge.xy; let b=edge.zw; let ab=b-a;
+      let denom=max(dot(ab,ab),1e-12);
+      let q=a+ab*clamp(dot(f.pos-a,ab)/denom,0.0,1.0);
+      let d2=dot(f.pos-q,f.pos-q);
+      if(d2<bestD2){bestD2=d2;nearest=q;}
+      if((a.y>f.pos.y)!=(b.y>f.pos.y)){
+        let crossX=a.x+(f.pos.y-a.y)*(b.x-a.x)/(b.y-a.y);
+        if(f.pos.x<crossX){inside=!inside;}
+      }
+    }
+    let delta=f.pos-nearest;let distance=sqrt(max(bestD2,1e-12));
+    let fallback=normalize((params.boardMin+params.boardMax)*0.5-f.pos+vec2<f32>(1e-5,0.0));
+    let outward=select(-fallback,delta/distance,bestD2>1e-10);
+    let a=radians(f.rot);let ux=vec2<f32>(cos(a),sin(a));let uy=vec2<f32>(-sin(a),cos(a));
+    let extent=abs(dot(outward,ux))*f.half.x+abs(dot(outward,uy))*f.half.y+params.view.w;
+    if(inside){if(distance<extent){force+=outward*(extent-distance)*params.weights.z;}}
+    else{force-=outward*(distance+extent)*params.weights.z;}
+  }
   forces[i] = force;
 }
 
@@ -260,7 +281,7 @@ fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
 const RENDER_WGSL = /* wgsl */ `
 struct Footprint {
   pos: vec2<f32>, half: vec2<f32>, vel: vec2<f32>, rot: f32, flags: u32,
-  firstPad: u32, padCount: u32, side: i32, _pad0: u32,
+  firstPad: u32, padCount: u32, layer: i32, _pad0: u32,
 };
 struct Pad {
   local: vec2<f32>, size: vec2<f32>, rot: f32, net: u32, parent: u32, _pad0: u32,
@@ -273,6 +294,7 @@ struct Params {
 @group(0) @binding(1) var<storage, read> pads: array<Pad>;
 @group(0) @binding(2) var<storage, read> links: array<vec2<u32>>;
 @group(0) @binding(3) var<uniform> params: Params;
+@group(0) @binding(4) var<storage, read> boardEdges: array<vec4<f32>>;
 
 fn rot2(p: vec2<f32>, deg: f32) -> vec2<f32> {
   let a=radians(deg); let c=cos(a); let s=sin(a);
@@ -294,8 +316,8 @@ fn padWorld(pi:u32)->vec2<f32>{ let p=pads[pi]; let f=fps[p.parent]; return f.po
 struct VOut { @builtin(position) pos:vec4<f32>, @location(0) color:vec4<f32> };
 
 @vertex fn boardVS(@builtin(vertex_index) vi:u32)->VOut{
-  let q=quad(vi); let c=(params.boardMin+params.boardMax)*0.5; let h=(params.boardMax-params.boardMin)*0.5;
-  var o:VOut; o.pos=toClip(c+q*h); o.color=vec4(0.075,0.095,0.12,1.0); return o;
+  let edge=boardEdges[vi/2u];let world=select(edge.xy,edge.zw,(vi&1u)==1u);
+  var o:VOut; o.pos=toClip(world); o.color=vec4(0.22,0.72,0.62,1.0); return o;
 }
 @fragment fn colorFS(i:VOut)->@location(0) vec4<f32>{ return i.color; }
 
@@ -303,7 +325,11 @@ struct VOut { @builtin(position) pos:vec4<f32>, @location(0) color:vec4<f32> };
   let f=fps[ii]; let q=quad(vi); let world=f.pos+rot2(q*f.half,f.rot);
   let h=f32((ii*1103515245u+12345u)&255u)/255.0;
   var col=vec3(0.18+0.25*h,0.42+0.22*(1.0-h),0.58+0.22*h);
-  if (f.side<0) { col=vec3(0.48,0.32,0.62); }
+  let palette=array<vec3<f32>,6>(
+    vec3(0.20,0.58,0.78), vec3(0.64,0.34,0.73), vec3(0.27,0.68,0.48),
+    vec3(0.86,0.48,0.24), vec3(0.72,0.63,0.22), vec3(0.37,0.49,0.82)
+  );
+  col=palette[u32(max(f.layer,0))%6u]*(0.82+0.18*h);
   if ((f.flags&1u)!=0u) { col=vec3(0.38,0.41,0.46); }
   if (params.grid.z==ii+1u) { col=vec3(1.0,0.55,0.15); }
   var o:VOut; o.pos=toClip(world); o.color=vec4(col,0.93); return o;
@@ -338,7 +364,8 @@ function packFootprints(design) {
     dv.setFloat32(o+16,0,true); dv.setFloat32(o+20,0,true);
     dv.setFloat32(o+24,f.rot||0,true); dv.setUint32(o+28,f.fixed?1:0,true);
     dv.setUint32(o+32,f.firstPad||0,true); dv.setUint32(o+36,f.padCount||0,true);
-    dv.setInt32(o+40,f.side||1,true); dv.setUint32(o+44,0,true);
+    const layer=Number.isInteger(f.layer)?f.layer:(f.side<0?1:0);
+    dv.setInt32(o+40,layer,true); dv.setUint32(o+44,0,true);
   }); return new Uint8Array(ab);
 }
 function packPads(design){
@@ -349,6 +376,12 @@ function packPads(design){
   }); return new Uint8Array(ab);
 }
 function packLinks(design){ const a=new Uint32Array(design.links.length*2); design.links.forEach((l,i)=>{a[2*i]=l[0];a[2*i+1]=l[1];}); return a; }
+function packBoardEdges(design){
+  const edges=[];const contours=design.board.contours||[];
+  for(const contour of contours){if(contour.length<2)continue;for(let i=0;i<contour.length;i++){const a=contour[i],b=contour[(i+1)%contour.length];if(Math.hypot(a[0]-b[0],a[1]-b[1])>1e-6)edges.push(a[0],a[1],b[0],b[1]);}}
+  if(!edges.length){const b=design.board;edges.push(b.minX,b.minY,b.maxX,b.minY,b.maxX,b.minY,b.maxX,b.maxY,b.maxX,b.maxY,b.minX,b.maxY,b.minX,b.maxY,b.minX,b.minY);}
+  return new Float32Array(edges);
+}
 
 export class GPUPlacer {
   constructor(canvas, callbacks={}) {
@@ -392,6 +425,7 @@ export class GPUPlacer {
       {binding:5,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},
       {binding:6,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},
       {binding:7,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}},
+      {binding:8,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},
     ]});
     const computeLayout=d.createPipelineLayout({bindGroupLayouts:[this.computeBGL]});
     this.computeP={
@@ -406,26 +440,29 @@ export class GPUPlacer {
       {binding:1,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}},
       {binding:2,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}},
       {binding:3,visibility:GPUShaderStage.VERTEX,buffer:{type:'uniform'}},
+      {binding:4,visibility:GPUShaderStage.VERTEX,buffer:{type:'read-only-storage'}},
     ]});
     const renderLayout=d.createPipelineLayout({bindGroupLayouts:[this.renderBGL]});
     const blend={color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha',operation:'add'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha',operation:'add'}};
     const mk=(label,vs,topology='triangle-list',blendOn=true)=>d.createRenderPipeline({label,layout:renderLayout,vertex:{module:this.renderModule,entryPoint:vs},fragment:{module:this.renderModule,entryPoint:'colorFS',targets:[{format:this.format,blend:blendOn?blend:undefined}]},primitive:{topology}});
-    this.renderP={board:mk('board','boardVS','triangle-list',false),links:mk('links','linkVS','line-list',true),fps:mk('footprints','footprintVS'),pads:mk('pads','padVS')};
+    this.renderP={board:mk('board','boardVS','line-list',false),links:mk('links','linkVS','line-list',true),fps:mk('footprints','footprintVS'),pads:mk('pads','padVS')};
   }
 
   _destroyDesignBuffers(){
-    for(const k of ['fpBuffer','padBuffer','linkBuffer','bboxBuffer','gridCountBuffer','gridItemBuffer','forceBuffer','metricBuffer','paramBuffer','fpReadback','bboxReadback','metricReadback']) this[k]?.destroy?.();
+    for(const k of ['fpBuffer','padBuffer','linkBuffer','boardBuffer','bboxBuffer','gridCountBuffer','gridItemBuffer','forceBuffer','metricBuffer','paramBuffer','fpReadback','bboxReadback','metricReadback']) this[k]?.destroy?.();
   }
 
   loadDesign(design){
     this._destroyDesignBuffers(); this.design=design; const d=this.device;
     this.fpCount=design.footprints.length; this.padCount=design.pads.length; this.netCount=design.nets.length; this.linkCount=design.links.length;
+    this.layerCount=Math.max(1,...design.footprints.map(f=>(Number.isInteger(f.layer)?f.layer:(f.side<0?1:0))+1));
     const maxHalf=Math.max(1,...design.footprints.map(f=>Math.max(f.halfW,f.halfH))); this.maxHalf=maxHalf;
     this._rebuildGrid();
-    const fp=packFootprints(design), pads=packPads(design), links=packLinks(design);
+    const fp=packFootprints(design), pads=packPads(design), links=packLinks(design), boardEdges=packBoardEdges(design);this.boardEdgeCount=boardEdges.length/4;
     this.fpBuffer=makeBuffer(d,'footprints',fp.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC|GPUBufferUsage.COPY_DST,fp);
     this.padBuffer=makeBuffer(d,'pads',Math.max(4,pads.byteLength),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,pads.byteLength?pads:new Uint8Array(4));
     this.linkBuffer=makeBuffer(d,'links',Math.max(8,links.byteLength),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,links.byteLength?links:new Uint32Array(2));
+    this.boardBuffer=makeBuffer(d,'board polygon edges',boardEdges.byteLength,GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST,boardEdges);
     this.bboxBuffer=makeBuffer(d,'net bbox',Math.max(16,this.netCount*16),GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC);
     this.gridCountBuffer=makeBuffer(d,'grid counts',Math.max(4,this.gridCells*4),GPUBufferUsage.STORAGE);
     this.gridItemBuffer=makeBuffer(d,'grid items',Math.max(4,this.gridCells*BUCKET_CAP*4),GPUBufferUsage.STORAGE);
@@ -448,7 +485,8 @@ export class GPUPlacer {
   _rebuildGrid(){
     if(!this.design) return;
     const b=this.design.board; const cell=Math.max(1,this.weights.gridCell);
-    this.gridCols=Math.max(1,Math.ceil((b.maxX-b.minX)/cell)); this.gridRows=Math.max(1,Math.ceil((b.maxY-b.minY)/cell)); this.gridCells=this.gridCols*this.gridRows;
+    this.gridCols=Math.max(1,Math.ceil((b.maxX-b.minX)/cell)); this.gridRows=Math.max(1,Math.ceil((b.maxY-b.minY)/cell));
+    this.gridCells=this.gridCols*this.gridRows*(this.layerCount||1);
   }
 
   _createBindGroups(){
@@ -456,11 +494,11 @@ export class GPUPlacer {
     const ce=[
       {binding:0,resource:{buffer:this.fpBuffer}},{binding:1,resource:{buffer:this.padBuffer}},{binding:2,resource:{buffer:this.bboxBuffer}},
       {binding:3,resource:{buffer:this.gridCountBuffer}},{binding:4,resource:{buffer:this.gridItemBuffer}},{binding:5,resource:{buffer:this.forceBuffer}},
-      {binding:6,resource:{buffer:this.metricBuffer}},{binding:7,resource:{buffer:this.paramBuffer}},
+      {binding:6,resource:{buffer:this.metricBuffer}},{binding:7,resource:{buffer:this.paramBuffer}},{binding:8,resource:{buffer:this.boardBuffer}},
     ];
     const cbg=d.createBindGroup({layout:this.computeBGL,entries:ce});
     this.computeBG={reset:cbg,bbox:cbg,bin:cbg,force:cbg,integrate:cbg};
-    const re=[{binding:0,resource:{buffer:this.fpBuffer}},{binding:1,resource:{buffer:this.padBuffer}},{binding:2,resource:{buffer:this.linkBuffer}},{binding:3,resource:{buffer:this.paramBuffer}}];
+    const re=[{binding:0,resource:{buffer:this.fpBuffer}},{binding:1,resource:{buffer:this.padBuffer}},{binding:2,resource:{buffer:this.linkBuffer}},{binding:3,resource:{buffer:this.paramBuffer}},{binding:4,resource:{buffer:this.boardBuffer}}];
     const rbg=d.createBindGroup({layout:this.renderBGL,entries:re});
     this.renderBG={board:rbg,links:rbg,fps:rbg,pads:rbg};
   }
@@ -498,7 +536,7 @@ export class GPUPlacer {
     f(48,this.weights.dt);f(52,this.weights.maxStep);f(56,this.weights.gridCell);f(60,this.view.zoom*(this.canvas.width/Math.max(1,this.canvas.clientWidth)));
     u(64,this.fpCount);u(68,this.padCount);u(72,this.netCount);u(76,this.gridCells);
     u(80,this.gridCols);u(84,this.gridRows);u(88,this.dragged>=0?this.dragged+1:0);u(92,BUCKET_CAP);
-    f(96,this.view.panX);f(100,this.view.panY);f(104,this.maxHalf);f(108,this.weights.clearance); f(112,FIXED_SCALE);f(116,0);f(120,0);f(124,0);
+    f(96,this.view.panX);f(100,this.view.panY);f(104,this.maxHalf);f(108,this.weights.clearance); f(112,this.boardEdgeCount||0);f(116,0);f(120,0);f(124,0);
     this.device.queue.writeBuffer(this.paramBuffer,0,ab);
   }
 
@@ -540,7 +578,7 @@ export class GPUPlacer {
     if(!this.design)return;
     const view=this.context.getCurrentTexture().createView();
     const p=encoder.beginRenderPass({colorAttachments:[{view,clearValue:{r:0.035,g:0.048,b:0.067,a:1},loadOp:'clear',storeOp:'store'}]});
-    p.setPipeline(this.renderP.board);p.setBindGroup(0,this.renderBG.board);p.draw(6);
+    p.setPipeline(this.renderP.board);p.setBindGroup(0,this.renderBG.board);p.draw(this.boardEdgeCount*2);
     if(this.linkCount){p.setPipeline(this.renderP.links);p.setBindGroup(0,this.renderBG.links);p.draw(2,this.linkCount);}
     if(this.fpCount){p.setPipeline(this.renderP.fps);p.setBindGroup(0,this.renderBG.fps);p.draw(6,this.fpCount);}
     if(this.padCount && this.view.zoom>2.0){p.setPipeline(this.renderP.pads);p.setBindGroup(0,this.renderBG.pads);p.draw(6,this.padCount);}
@@ -572,7 +610,20 @@ export class GPUPlacer {
     }catch(err){this.callbacks.onError?.(`readback: ${err.message}`);return null;}finally{this.readbackInFlight=false;}
   }
 
-  async exportPlacement(){ await this.readback(); return this.design.footprints.map((f,i)=>({id:i,reference:f.name,x:f.x,y:f.y,rotation:f.rot,fixed:f.fixed})); }
+  async exportPlacement(){ await this.readback(); return this.design.footprints.map((f,i)=>({id:i,reference:f.name,x:f.x,y:f.y,rotation:f.rot,fixed:f.fixed,layer:f.layer??(f.side<0?1:0)})); }
+
+  applyPlacement(placement){
+    if(!this.design || !Array.isArray(placement)) throw new Error('DreamPlace 返回的 placement 无效。');
+    const byId=new Map(placement.map((p,i)=>[Number.isInteger(p.id)?p.id:i,p]));
+    for(const [id,p] of byId){
+      const f=this.design.footprints[id]; if(!f)continue;
+      const x=Number(p.x),y=Number(p.y); if(!Number.isFinite(x)||!Number.isFinite(y))continue;
+      f.x=x;f.y=y;if(Number.isFinite(Number(p.rotation)))f.rot=Number(p.rotation);
+    }
+    this.device.queue.writeBuffer(this.fpBuffer,0,packFootprints(this.design));
+    const encoder=this.device.createCommandEncoder({label:'DreamPlace result analysis'});
+    this.encodeAnalysis(encoder);this.device.queue.submit([encoder.finish()]);
+  }
 }
 
 export {FP_STRIDE};

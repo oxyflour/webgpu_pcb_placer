@@ -11,7 +11,7 @@
     <header>
       <div>
         <h1>WebGPU PCB Interactive Placer</h1>
-        <p>真实 KiCad .kicad_pcb / 2k–10k footprint stress test · pin-aware HPWL · GPU spatial grid overlap</p>
+        <p>真实 KiCad / ODB++ PCB · 2k–10k footprint stress test · pin-aware HPWL · GPU spatial grid overlap</p>
       </div>
       <div id="webgpuBadge" class="badge">检测 WebGPU…</div>
     </header>
@@ -20,8 +20,8 @@
       <section>
         <h2>1 · 载入设计</h2>
         <label class="fileButton">
-          <input id="fileInput" type="file" accept=".kicad_pcb" />
-          打开 .kicad_pcb
+          <input id="fileInput" type="file" accept=".kicad_pcb,.tgz,.tar.gz,.tar" />
+          打开 KiCad / ODB++
         </label>
         <div class="buttonRow">
           <button data-stress="2000">2k Stress</button>
@@ -45,6 +45,13 @@
           <button id="pauseBtn">暂停</button>
           <button id="resetBtn">重置</button>
         </div>
+      </section>
+
+      <section>
+        <h2>DreamPlace 后台</h2>
+        <button id="dreamPlaceBtn" class="wide" disabled>发送后台计算</button>
+        <div id="dreamPlaceStatus" class="small">正在检测后台…</div>
+        <div id="layerList" class="layerList"></div>
       </section>
 
       <section>
@@ -75,6 +82,7 @@
           <div><span>Footprints</span><b id="mFootprints">—</b></div>
           <div><span>Pads</span><b id="mPads">—</b></div>
           <div><span>Nets</span><b id="mNets">—</b></div>
+          <div><span>Physical layers</span><b id="mLayers">—</b></div>
           <div><span>Ratsnest links</span><b id="mLinks">—</b></div>
           <div><span>HPWL</span><b id="mHpwl">—</b></div>
           <div><span>Overlap pairs</span><b id="mOverlap">—</b></div>
@@ -86,7 +94,7 @@
 
       <section>
         <button id="exportBtn" class="wide">导出 placement JSON</button>
-        <p class="small">第一版只导出坐标 JSON，不改写原 KiCad 文件。原有 tracks/vias 不参与优化。</p>
+        <p class="small">当前只导出坐标 JSON，不改写原 KiCad / ODB++ 文件。原有 tracks/vias 不参与优化。</p>
       </section>
     </aside>
 
@@ -100,6 +108,6 @@
     </main>
   </div>
 
-  <script type="module" src="./src/main.js?v=6"></script>
+  <script type="module" src="./src/main.js?v=7"></script>
 </body>
 </html>

@@ -18,6 +18,7 @@ section { padding:12px; margin-bottom:10px; border:1px solid #273142; border-rad
 h2 { margin:0 0 10px; font-size:13px; color:#dce6f5; }
 button, .fileButton { border:1px solid #384760; background:#1b2635; color:#e8eef7; border-radius:7px; padding:7px 10px; cursor:pointer; font-size:12px; }
 button:hover, .fileButton:hover { background:#243348; }
+button:disabled { cursor:not-allowed; opacity:.55; }
 button.wide { width:100%; }
 .fileButton { display:block; text-align:center; margin-bottom:8px; }
 .fileButton input { display:none; }
@@ -25,6 +26,8 @@ button.wide { width:100%; }
 .buttonRow > * { flex:1; }
 .small { color:#8390a2; font-size:11px; line-height:1.4; }
 .help { color:#9eabbc; font-size:11px; line-height:1.55; }
+.layerList { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; }
+.layerChip { border-left:3px solid var(--layer-color); background:#0f151e; border-radius:4px; padding:3px 6px; color:#aeb9c8; font-size:10px; }
 label { display:block; color:#aeb9c8; font-size:11px; margin:8px 0; }
 label span { float:right; color:#dce6f5; font-variant-numeric:tabular-nums; }
 input[type=range] { width:100%; margin-top:5px; }

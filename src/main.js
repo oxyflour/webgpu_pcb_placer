@@ -1,5 +1,7 @@
 import {parseKicadPCB, makeStressDesign} from './kicad.js';
-import {GPUPlacer} from './gpu.js?v=6';
+import {parseOdbArchive} from './odb.js';
+import {GPUPlacer} from './gpu.js?v=7';
+import {getDreamPlaceStatus, startDreamPlace} from './dreamplace.js';
 
 const $ = s => document.querySelector(s);
 const canvas=$('#gpuCanvas'), badge=$('#webgpuBadge'), errorPanel=$('#errorPanel');
@@ -15,6 +17,14 @@ function fmt(v,d=1){return Number.isFinite(v)?v.toLocaleString(undefined,{maximu
 function updateDesignUI(d){
   design=d; selected=-1; $('#designName').textContent=d.name; $('#selection').textContent='未选择器件';
   $('#mFootprints').textContent=fmt(d.footprints.length,0); $('#mPads').textContent=fmt(d.pads.length,0); $('#mNets').textContent=fmt(d.nets.length,0); $('#mLinks').textContent=fmt(d.links.length,0);
+  const layers=d.layers?.length?d.layers:[{id:0,name:'默认层'}];
+  $('#mLayers').textContent=fmt(layers.length,0);
+  const colors=['#3394c7','#a357ba','#45ad7a','#db7a3d','#b8a138','#5f7dd1'];
+  $('#layerList').replaceChildren(...layers.map((layer,index)=>{
+    const chip=document.createElement('span');chip.className='layerChip';chip.style.setProperty('--layer-color',colors[index%colors.length]);
+    const count=d.footprints.filter(fp=>(fp.layer??(fp.side<0?1:0))===layer.id).length;
+    chip.textContent=`${layer.name} · ${count.toLocaleString()}`;return chip;
+  }));
   $('#mHpwl').textContent='…'; $('#mOverlap').textContent='…'; $('#mOverflow').textContent='…';
 }
 function updateSelection(){
@@ -89,12 +99,12 @@ $('#resetBtn').addEventListener('click',()=>{
   if(!placer)return;
   placer.resetPositions();placer.fitView();placer.paused=true;
   $('#pauseBtn').textContent='开始优化';
-  $('#loadStatus').textContent=design?.source==='kicad'?'已恢复文件中的初始 layout；尚未优化。':'已恢复初始 layout；尚未优化。';
+  $('#loadStatus').textContent=(design?.source==='kicad'||design?.source==='odb')?'已恢复文件中的初始 layout；尚未优化。':'已恢复初始 layout；尚未优化。';
 });
 
 async function loadDesign(d,status=''){
   clearError();updateDesignUI(d);placer.loadDesign(d);placer.setIterations(Number($('#iterations').value));
-  const imported=d.source==='kicad';
+  const imported=d.source==='kicad'||d.source==='odb';
   placer.paused=imported;
   $('#pauseBtn').textContent=imported?'开始优化':'暂停';
   $('#loadStatus').textContent=imported
@@ -105,12 +115,32 @@ for(const b of document.querySelectorAll('[data-stress]')) b.addEventListener('c
 
 $('#fileInput').addEventListener('change',async e=>{
   const file=e.target.files?.[0];if(!file)return;
-  try{$('#loadStatus').textContent=`读取 ${file.name} (${(file.size/1048576).toFixed(1)} MB)…`;await new Promise(r=>setTimeout(r,20));const text=await file.text();$('#loadStatus').textContent='解析 KiCad footprint / pad / net…';await new Promise(r=>setTimeout(r,20));const d=parseKicadPCB(text,file.name);loadDesign(d,`${file.name}: ${d.footprints.length.toLocaleString()} footprints / ${d.pads.length.toLocaleString()} pads / ${d.nets.length.toLocaleString()} nets`);}catch(err){showError(err);$('#loadStatus').textContent='载入失败。';}
+  try{
+    $('#loadStatus').textContent=`读取 ${file.name} (${(file.size/1048576).toFixed(1)} MB)…`;
+    await new Promise(r=>setTimeout(r,20));
+    const odb=/\.(?:tgz|tar\.gz|tar)$/i.test(file.name);
+    $('#loadStatus').textContent=odb?'解压并解析 ODB++ job…':'解析 KiCad footprint / pad / net…';
+    await new Promise(r=>setTimeout(r,20));
+    const d=odb?await parseOdbArchive(await file.arrayBuffer(),file.name):parseKicadPCB(await file.text(),file.name);
+    loadDesign(d,`${file.name}: ${d.footprints.length.toLocaleString()} footprints / ${d.pads.length.toLocaleString()} pads / ${d.nets.length.toLocaleString()} nets`);
+  }catch(err){showError(err);$('#loadStatus').textContent='载入失败。';}
 });
 
 $('#exportBtn').addEventListener('click',async()=>{
   if(!placer||!design)return;const placement=await placer.exportPlacement();const payload={design:design.name,board:design.board,generatedAt:new Date().toISOString(),placement};
   const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=(design.name.replace(/[^a-z0-9_-]+/gi,'_')||'placement')+'.placement.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+
+$('#dreamPlaceBtn').addEventListener('click',async()=>{
+  if(!placer||!design)return;
+  const button=$('#dreamPlaceBtn'),status=$('#dreamPlaceStatus');button.disabled=true;
+  try{
+    status.textContent='任务排队中…';
+    const result=await startDreamPlace(design,{gpu:true,parallel_layers:1},job=>status.textContent=`后台：${job.status}`);
+    placer.paused=true;$('#pauseBtn').textContent='继续';placer.applyPlacement(result.placement);
+    status.textContent=`完成 · ${result.placement.length.toLocaleString()} 个器件 · ${result.layers?.length||1} 层`;
+  }catch(err){console.error(err);status.textContent=`后台失败：${err.message}`;}
+  finally{button.disabled=false;}
 });
 
 async function boot(){
@@ -123,6 +153,10 @@ async function boot(){
     const {adapter,device}=await placer.init();badge.classList.add('ok');
     const info=adapter.info||{};badge.textContent=`WebGPU ✓ ${info.vendor||''} ${info.architecture||''}`.trim();
     const lim=device.limits;$('#loadStatus').textContent=`WebGPU ready · storage binding ≤ ${(Number(lim.maxStorageBufferBindingSize)/1048576).toFixed(0)} MB`;
+    getDreamPlaceStatus().then(s=>{
+      $('#dreamPlaceBtn').disabled=!s.configured;
+      $('#dreamPlaceStatus').textContent=s.configured?'后台已就绪':'后台服务已启动，但尚未配置 DREAMPLACE_COMMAND';
+    }).catch(()=>{$('#dreamPlaceBtn').disabled=true;$('#dreamPlaceStatus').textContent='请使用 python server.py 启动后台';});
     resize();loadDesign(makeStressDesign(2000),'默认 2k stress case 已载入；也可打开真实 .kicad_pcb。');
     const loop=t=>{placer.frame(t);raf=requestAnimationFrame(loop);};raf=requestAnimationFrame(loop);
   }catch(err){badge.classList.add('bad');badge.textContent='WebGPU 不可用';showError(err);}
