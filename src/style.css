@@ -24,6 +24,7 @@ button.wide { width:100%; }
 .fileButton input { display:none; }
 .buttonRow { display:flex; gap:6px; margin-top:8px; }
 .buttonRow > * { flex:1; }
+.buttonRow.compact button { padding:5px 3px; font-size:10px; }
 .small { color:#8390a2; font-size:11px; line-height:1.4; }
 .help { color:#9eabbc; font-size:11px; line-height:1.55; }
 .layerList { display:flex; flex-wrap:wrap; gap:5px; margin-top:8px; }

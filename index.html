@@ -29,6 +29,12 @@
           <button data-stress="10000">10k</button>
         </div>
         <div id="loadStatus" class="small">默认载入 2k 合成压力板。</div>
+        <div id="layerList" class="layerList"></div>
+        <div class="buttonRow compact">
+          <button data-benchmark="./benchmark/ciaa-Hardware/PCB/Z3R0/ciaa-z3r0.kicad_pcb" data-name="Z3R0 · Easy">Repo 34</button>
+          <button data-benchmark="./benchmark/ciaa-Hardware/PCB/pico/picociaa.kicad_pcb" data-name="PicoCIAA · Medium">Repo 67</button>
+          <button data-benchmark="./benchmark/ciaa-Hardware/PCB/EDU-INTEL/edk.kicad_pcb" data-name="EDU Intel · Target">Repo 87</button>
+        </div>
       </section>
 
       <section>
@@ -48,10 +54,15 @@
       </section>
 
       <section>
-        <h2>DreamPlace 后台</h2>
-        <button id="dreamPlaceBtn" class="wide" disabled>发送后台计算</button>
-        <div id="dreamPlaceStatus" class="small">正在检测后台…</div>
-        <div id="layerList" class="layerList"></div>
+        <h2>Hybrid Optimization MVP</h2>
+        <label>Parallel SA chains <span id="hybridChainVal">8</span>
+          <input id="hybridChains" type="range" min="1" max="16" value="8" />
+        </label>
+        <label>SA sweeps <span id="hybridSweepVal">120</span>
+          <input id="hybridSweeps" type="range" min="20" max="400" step="20" value="120" />
+        </label>
+        <button id="hybridBtn" class="wide" disabled>运行 Hybrid</button>
+        <div id="hybridStatus" class="small">请选择不超过 250 个 footprint 的设计。</div>
       </section>
 
       <section>
@@ -108,6 +119,6 @@
     </main>
   </div>
 
-  <script type="module" src="./src/main.js?v=7"></script>
+  <script type="module" src="./src/main.js?v=8"></script>
 </body>
 </html>

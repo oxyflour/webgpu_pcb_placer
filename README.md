@@ -1,29 +1,27 @@
 # WebGPU PCB Interactive Placer — MVP
 
-## DreamPlace 后台与多层预览
-
-现在包含两个互补的计算路径：
-
-- 浏览器 WebGPU 持续做低延迟预览。所有物理层在同一批 dispatch 中更新；网络 HPWL 可以跨层，实体重叠只在同层产生排斥力。
-- `server.py` 提供异步 DreamPlace 任务 API。官方 DreamPlace 在后台完成全局布局后，浏览器会直接把结果写回 GPU buffer。
-
-启动前先准备并编译[官方 DREAMPlace](https://github.com/limbo018/DREAMPlace)，然后设置环境变量：
-
-```powershell
-$env:DREAMPLACE_ROOT = 'C:\path\to\DREAMPlace'
-$env:DREAMPLACE_COMMAND = 'python scripts/dreamplace_runner.py --input {input} --output {output}'
-python server.py
-```
-
-也可以把 `DREAMPLACE_COMMAND` 指向远端调度器或自定义容器 runner。runner 输入为 `{design, options}` JSON，输出必须为：
-
-```json
-{"placement":[{"id":0,"x":12.3,"y":45.6,"rotation":0,"layer":0}]}
-```
-
-内置 `scripts/dreamplace_runner.py` 会把每个物理层转换成一个 Bookshelf case；其他层器件在该 case 中作为 fixed terminals，从而保留跨层网络约束，又不会制造层间假碰撞。`parallel_layers` 可控制后台同时运行的层数，默认 1，以避免多个 DreamPlace 进程争抢显存。
-
 这是一个**可直接在浏览器运行**的交互式 PCB placement 原型。目标不是替代 KiCad，而是验证：在 2k–10k footprint 规模下，能否把 placement 的高频内循环放进 WebGPU，做到工程师拖动元件时持续局部重排。
+
+布局计算完全在浏览器的 WebGPU 中运行。所有物理层在同一批 dispatch 中更新；网络 HPWL 可以跨层，实体重叠只在同层产生排斥力，不需要后台计算服务。
+
+## Hybrid Optimization MVP
+
+页面内置面向 `N ≤ 250` 的 Hybrid 验证路径：
+
+```text
+continuous refinement → legalization → parallel SA → refinement
+```
+
+当前版本先用 JavaScript 参考实现验证算法正确性和 benchmark 方法，布局结果直接写回 WebGPU buffer 渲染与分析。SA 支持 translate / swap / rotate、多温度并行 chain 和 Metropolis acceptance；Legalizer 使用旋转矩形 SAT、复杂板框/孔洞检查与迭代分离。后续将根据 benchmark 热点把 chain evaluation 和 proposal acceptance 批量迁移到 WebGPU compute kernel。
+
+侧栏的 `Repo 34 / 67 / 87` 会直接载入仓库中的三块真实 KiCad 测试板。命令行回归和基准：
+
+```bash
+npm test
+npm run benchmark:hybrid
+```
+
+真实 PCB 可能包含有意伸出 `Edge.Cuts` 的板边连接器。Hybrid 导入时会将这类器件保留为固定 terminal，不把已有机械外伸误判为可修复的布局错误。
 
 ## 当前实现
 

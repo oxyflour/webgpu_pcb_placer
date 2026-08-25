@@ -1,2 +1,2 @@
 Write-Host "Open http://localhost:8000 in Chrome/Edge"
-python server.py
+py -m http.server 8000

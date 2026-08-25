@@ -1,7 +1,7 @@
 import {parseKicadPCB, makeStressDesign} from './kicad.js';
 import {parseOdbArchive} from './odb.js';
-import {GPUPlacer} from './gpu.js?v=7';
-import {getDreamPlaceStatus, startDreamPlace} from './dreamplace.js';
+import {GPUPlacer} from './gpu.js?v=8';
+import {runHybridOptimization} from './hybrid.js';
 
 const $ = s => document.querySelector(s);
 const canvas=$('#gpuCanvas'), badge=$('#webgpuBadge'), errorPanel=$('#errorPanel');
@@ -26,6 +26,8 @@ function updateDesignUI(d){
     chip.textContent=`${layer.name} · ${count.toLocaleString()}`;return chip;
   }));
   $('#mHpwl').textContent='…'; $('#mOverlap').textContent='…'; $('#mOverflow').textContent='…';
+  $('#hybridBtn').disabled=d.footprints.length>250;
+  $('#hybridStatus').textContent=d.footprints.length>250?'Hybrid MVP 当前限 250 个 footprint；请选择仓库测试板。':'已就绪：连续优化 → Legalizer → 并行 SA → 精修。';
 }
 function updateSelection(){
   if(!design||selected<0){$('#selection').textContent='未选择器件';return;}
@@ -92,6 +94,7 @@ function bindSlider(id,valId,key,parse=Number,event='input'){
 $('#iterations').addEventListener('input',e=>{const v=Number(e.target.value);$('#iterVal').textContent=v;placer?.setIterations(v);});$('#iterVal').textContent=$('#iterations').value;
 bindSlider('#wireWeight','#wireVal','wire');bindSlider('#overlapWeight','#overlapVal','overlap');bindSlider('#boundaryWeight','#boundaryVal','boundary');bindSlider('#maxStep','#stepVal','maxStep');
 const grid=$('#gridCell'); const gridDisplay=()=>$('#gridVal').textContent=grid.value;grid.addEventListener('input',gridDisplay);grid.addEventListener('change',()=>placer?.setGridCell(Number(grid.value)));gridDisplay();
+for(const [input,output] of [['#hybridChains','#hybridChainVal'],['#hybridSweeps','#hybridSweepVal']])$(input).addEventListener('input',()=>$(output).textContent=$(input).value);
 
 $('#fitBtn').addEventListener('click',()=>placer?.fitView());
 $('#pauseBtn').addEventListener('click',()=>{if(!placer)return;placer.paused=!placer.paused;$('#pauseBtn').textContent=placer.paused?'继续':'暂停';});
@@ -113,6 +116,15 @@ async function loadDesign(d,status=''){
 }
 for(const b of document.querySelectorAll('[data-stress]')) b.addEventListener('click',()=>{const n=Number(b.dataset.stress);$('#loadStatus').textContent=`生成 ${n.toLocaleString()} footprint stress case…`;setTimeout(()=>loadDesign(makeStressDesign(n),`Stress case: ${n.toLocaleString()} footprints / ${(n*4).toLocaleString()} pads`),0);});
 
+for(const b of document.querySelectorAll('[data-benchmark]'))b.addEventListener('click',async()=>{
+  try{
+    $('#loadStatus').textContent=`读取仓库测试板 ${b.textContent.trim()}…`;
+    const response=await fetch(b.dataset.benchmark);if(!response.ok)throw new Error(`HTTP ${response.status}`);
+    const d=parseKicadPCB(await response.text(),b.dataset.name||b.textContent.trim());
+    loadDesign(d,`仓库测试板 · ${d.footprints.length} footprints / ${d.links.length} links`);
+  }catch(err){showError(err);$('#loadStatus').textContent='仓库测试板载入失败。请通过本地 HTTP server 打开页面。';}
+});
+
 $('#fileInput').addEventListener('change',async e=>{
   const file=e.target.files?.[0];if(!file)return;
   try{
@@ -131,16 +143,18 @@ $('#exportBtn').addEventListener('click',async()=>{
   const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=(design.name.replace(/[^a-z0-9_-]+/gi,'_')||'placement')+'.placement.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 
-$('#dreamPlaceBtn').addEventListener('click',async()=>{
-  if(!placer||!design)return;
-  const button=$('#dreamPlaceBtn'),status=$('#dreamPlaceStatus');button.disabled=true;
+$('#hybridBtn').addEventListener('click',async()=>{
+  if(!placer||!design)return;const button=$('#hybridBtn'),status=$('#hybridStatus');button.disabled=true;placer.paused=true;$('#pauseBtn').textContent='开始优化';
   try{
-    status.textContent='任务排队中…';
-    const result=await startDreamPlace(design,{gpu:true,parallel_layers:1},job=>status.textContent=`后台：${job.status}`);
-    placer.paused=true;$('#pauseBtn').textContent='继续';placer.applyPlacement(result.placement);
-    status.textContent=`完成 · ${result.placement.length.toLocaleString()} 个器件 · ${result.layers?.length||1} 层`;
-  }catch(err){console.error(err);status.textContent=`后台失败：${err.message}`;}
-  finally{button.disabled=false;}
+    await placer.readback();
+    const result=await runHybridOptimization(design,{chains:Number($('#hybridChains').value),sweeps:Number($('#hybridSweeps').value),seed:0x51a51a,onProgress:p=>{
+      if(p.stage==='sa')status.textContent=`SA ${p.sweep}/${p.sweeps} · best ${fmt(p.best.wirelength,1)} mm · accept ${fmt(p.acceptance*100,1)}%`;
+      else status.textContent=p.stage==='continuous'?'连续优化…':p.stage==='legalize'?'Legalizer…':'最终精修…';
+    }});
+    placer.applyLayout(result.layout);
+    status.textContent=`完成 ${fmt(result.elapsedMs,0)} ms · ${fmt(result.initial.wirelength,1)} → ${fmt(result.metrics.wirelength,1)} mm · ${result.metrics.overlaps} overlap`;
+  }catch(err){showError(err);status.textContent=`Hybrid 失败：${err.message}`;}
+  finally{button.disabled=design.footprints.length>250;}
 });
 
 async function boot(){
@@ -153,10 +167,6 @@ async function boot(){
     const {adapter,device}=await placer.init();badge.classList.add('ok');
     const info=adapter.info||{};badge.textContent=`WebGPU ✓ ${info.vendor||''} ${info.architecture||''}`.trim();
     const lim=device.limits;$('#loadStatus').textContent=`WebGPU ready · storage binding ≤ ${(Number(lim.maxStorageBufferBindingSize)/1048576).toFixed(0)} MB`;
-    getDreamPlaceStatus().then(s=>{
-      $('#dreamPlaceBtn').disabled=!s.configured;
-      $('#dreamPlaceStatus').textContent=s.configured?'后台已就绪':'后台服务已启动，但尚未配置 DREAMPLACE_COMMAND';
-    }).catch(()=>{$('#dreamPlaceBtn').disabled=true;$('#dreamPlaceStatus').textContent='请使用 python server.py 启动后台';});
     resize();loadDesign(makeStressDesign(2000),'默认 2k stress case 已载入；也可打开真实 .kicad_pcb。');
     const loop=t=>{placer.frame(t);raf=requestAnimationFrame(loop);};raf=requestAnimationFrame(loop);
   }catch(err){badge.classList.add('bad');badge.textContent='WebGPU 不可用';showError(err);}

@@ -388,7 +388,7 @@ export class GPUPlacer {
     this.canvas=canvas; this.callbacks=callbacks; this.paused=false; this.iterations=8;
     this.weights={wire:0.75,overlap:8,boundary:10,damping:0.72,dt:0.035,maxStep:0.18,gridCell:8,clearance:0.25};
     this.view={panX:0,panY:0,zoom:4}; this.dragged=-1; this.dragPos=[0,0];
-    this.lastReadback=0; this.readbackInFlight=false; this.lastFrame=performance.now(); this.fpsEMA=0;
+    this.lastReadback=0; this.readbackInFlight=false; this.designGeneration=0;this.retiredBuffers=[];this.lastFrame=performance.now(); this.fpsEMA=0;
   }
 
   async init(){
@@ -449,11 +449,17 @@ export class GPUPlacer {
   }
 
   _destroyDesignBuffers(){
-    for(const k of ['fpBuffer','padBuffer','linkBuffer','boardBuffer','bboxBuffer','gridCountBuffer','gridItemBuffer','forceBuffer','metricBuffer','paramBuffer','fpReadback','bboxReadback','metricReadback']) this[k]?.destroy?.();
+    const keys=['fpBuffer','padBuffer','linkBuffer','boardBuffer','bboxBuffer','gridCountBuffer','gridItemBuffer','forceBuffer','metricBuffer','paramBuffer','fpReadback','bboxReadback','metricReadback'];
+    const buffers=keys.map(k=>this[k]).filter(Boolean);for(const k of keys)this[k]=null;
+    if(this.readbackInFlight)this.retiredBuffers.push(...buffers);else for(const buffer of buffers)buffer.destroy();
+  }
+
+  _releaseRetiredBuffers(){
+    const buffers=this.retiredBuffers.splice(0);for(const buffer of buffers)buffer.destroy();
   }
 
   loadDesign(design){
-    this._destroyDesignBuffers(); this.design=design; const d=this.device;
+    this.designGeneration++;this._destroyDesignBuffers(); this.design=design; const d=this.device;
     this.fpCount=design.footprints.length; this.padCount=design.pads.length; this.netCount=design.nets.length; this.linkCount=design.links.length;
     this.layerCount=Math.max(1,...design.footprints.map(f=>(Number.isInteger(f.layer)?f.layer:(f.side<0?1:0))+1));
     const maxHalf=Math.max(1,...design.footprints.map(f=>Math.max(f.halfW,f.halfH))); this.maxHalf=maxHalf;
@@ -549,6 +555,13 @@ export class GPUPlacer {
     this.device.queue.submit([encoder.finish()]);
   }
 
+  applyLayout(layout){
+    if(!this.design||!layout?.x||layout.x.length!==this.design.footprints.length)throw new Error('布局结果与当前设计不匹配。');
+    this.design.footprints.forEach((f,i)=>{const x=Number(layout.x[i]),y=Number(layout.y[i]),rot=Number(layout.rot?.[i]??f.rot);if(Number.isFinite(x)&&Number.isFinite(y)){f.x=x;f.y=y;}if(Number.isFinite(rot))f.rot=rot;});
+    this.device.queue.writeBuffer(this.fpBuffer,0,packFootprints(this.design));this.dragged=-1;this._writeParams();
+    const encoder=this.device.createCommandEncoder({label:'apply hybrid layout'});this.encodeAnalysis(encoder);this.device.queue.submit([encoder.finish()]);
+  }
+
   encodeCompute(encoder){
     if(this.paused||!this.design)return;
     const nReset=Math.max(this.netCount,this.gridCells,1), nPads=Math.max(this.padCount,1), nFp=Math.max(this.fpCount,1);
@@ -595,35 +608,29 @@ export class GPUPlacer {
 
   async readback(){
     if(this.readbackInFlight||!this.design)return null; this.readbackInFlight=true;
+    const generation=this.designGeneration,design=this.design,fpCount=this.fpCount,netCount=this.netCount;
+    const fpBuffer=this.fpBuffer,bboxBuffer=this.bboxBuffer,metricBuffer=this.metricBuffer;
+    const fpReadback=this.fpReadback,bboxReadback=this.bboxReadback,metricReadback=this.metricReadback;
     try{
-      const e=this.device.createCommandEncoder(); e.copyBufferToBuffer(this.fpBuffer,0,this.fpReadback,0,this.fpCount*FP_STRIDE);
-      if(this.netCount)e.copyBufferToBuffer(this.bboxBuffer,0,this.bboxReadback,0,this.netCount*16);
-      e.copyBufferToBuffer(this.metricBuffer,0,this.metricReadback,0,8); this.device.queue.submit([e.finish()]);
-      const waits=[this.fpReadback.mapAsync(GPUMapMode.READ),this.metricReadback.mapAsync(GPUMapMode.READ)]; if(this.netCount) waits.push(this.bboxReadback.mapAsync(GPUMapMode.READ)); await Promise.all(waits);
-      const fpdv=new DataView(this.fpReadback.getMappedRange());
-      this.design.footprints.forEach((f,i)=>{const o=i*FP_STRIDE;f.x=fpdv.getFloat32(o,true);f.y=fpdv.getFloat32(o+4,true);});
-      const mdv=new DataView(this.metricReadback.getMappedRange()); const overlap=mdv.getUint32(0,true),overflow=mdv.getUint32(4,true);
+      const e=this.device.createCommandEncoder(); e.copyBufferToBuffer(fpBuffer,0,fpReadback,0,fpCount*FP_STRIDE);
+      if(netCount)e.copyBufferToBuffer(bboxBuffer,0,bboxReadback,0,netCount*16);
+      e.copyBufferToBuffer(metricBuffer,0,metricReadback,0,8); this.device.queue.submit([e.finish()]);
+      const waits=[fpReadback.mapAsync(GPUMapMode.READ),metricReadback.mapAsync(GPUMapMode.READ)]; if(netCount) waits.push(bboxReadback.mapAsync(GPUMapMode.READ)); await Promise.all(waits);
+      if(generation!==this.designGeneration)return null;
+      const fpdv=new DataView(fpReadback.getMappedRange());
+      design.footprints.forEach((f,i)=>{const o=i*FP_STRIDE;f.x=fpdv.getFloat32(o,true);f.y=fpdv.getFloat32(o+4,true);});
+      const mdv=new DataView(metricReadback.getMappedRange()); const overlap=mdv.getUint32(0,true),overflow=mdv.getUint32(4,true);
       let hpwl=0;
-      if(this.netCount){const bdv=new DataView(this.bboxReadback.getMappedRange());for(let i=0;i<this.netCount;i++){const o=i*16;const minx=bdv.getInt32(o,true),maxx=bdv.getInt32(o+4,true),miny=bdv.getInt32(o+8,true),maxy=bdv.getInt32(o+12,true);if(minx<1900000000&&maxx>=minx&&miny<1900000000&&maxy>=miny)hpwl+=(maxx-minx+maxy-miny)/FIXED_SCALE;}}
-      this.fpReadback.unmap();this.metricReadback.unmap();if(this.netCount)this.bboxReadback.unmap();
+      if(netCount){const bdv=new DataView(bboxReadback.getMappedRange());for(let i=0;i<netCount;i++){const o=i*16;const minx=bdv.getInt32(o,true),maxx=bdv.getInt32(o+4,true),miny=bdv.getInt32(o+8,true),maxy=bdv.getInt32(o+12,true);if(minx<1900000000&&maxx>=minx&&miny<1900000000&&maxy>=miny)hpwl+=(maxx-minx+maxy-miny)/FIXED_SCALE;}}
       const stats={hpwl,overlap,overflow};this.callbacks.onStats?.(stats);return stats;
-    }catch(err){this.callbacks.onError?.(`readback: ${err.message}`);return null;}finally{this.readbackInFlight=false;}
+    }catch(err){if(generation===this.designGeneration)this.callbacks.onError?.(`readback: ${err.message}`);return null;}finally{
+      for(const buffer of [fpReadback,metricReadback,...(netCount?[bboxReadback]:[])])if(buffer?.mapState==='mapped')buffer.unmap();
+      this.readbackInFlight=false;this._releaseRetiredBuffers();
+    }
   }
 
   async exportPlacement(){ await this.readback(); return this.design.footprints.map((f,i)=>({id:i,reference:f.name,x:f.x,y:f.y,rotation:f.rot,fixed:f.fixed,layer:f.layer??(f.side<0?1:0)})); }
 
-  applyPlacement(placement){
-    if(!this.design || !Array.isArray(placement)) throw new Error('DreamPlace 返回的 placement 无效。');
-    const byId=new Map(placement.map((p,i)=>[Number.isInteger(p.id)?p.id:i,p]));
-    for(const [id,p] of byId){
-      const f=this.design.footprints[id]; if(!f)continue;
-      const x=Number(p.x),y=Number(p.y); if(!Number.isFinite(x)||!Number.isFinite(y))continue;
-      f.x=x;f.y=y;if(Number.isFinite(Number(p.rotation)))f.rot=Number(p.rotation);
-    }
-    this.device.queue.writeBuffer(this.fpBuffer,0,packFootprints(this.design));
-    const encoder=this.device.createCommandEncoder({label:'DreamPlace result analysis'});
-    this.encodeAnalysis(encoder);this.device.queue.submit([encoder.finish()]);
-  }
 }
 
 export {FP_STRIDE};

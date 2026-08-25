@@ -4,6 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "serve": "python server.py"
+    "serve": "py -m http.server 8000",
+    "test": "node --test",
+    "benchmark:hybrid": "node scripts/benchmark-hybrid.mjs"
   }
 }
