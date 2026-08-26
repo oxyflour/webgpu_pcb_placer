@@ -246,15 +246,18 @@ export async function runParallelSA(problem,input,options={}){
 
 export async function runHybridOptimization(design,options={}){
   if(design.footprints.length>(options.maxFootprints??250))throw new Error(`Hybrid MVP 当前最多处理 ${options.maxFootprints??250} 个 footprint；当前设计有 ${design.footprints.length} 个。`);
-  const problem=buildHybridProblem(design),initial=captureLayout(design),started=performance.now();
+  const problem=buildHybridProblem(design),initial=captureLayout(design),initialMetrics=evaluateLayout(problem,initial,options.clearance),started=performance.now();
   options.onProgress?.({stage:'continuous'});
   const first=continuousRefine(problem,initial,{iterations:options.continuousIterations??50,clearance:options.clearance});
   options.onProgress?.({stage:'legalize',metrics:first.metrics});
-  const sa=await runParallelSA(problem,first.layout,{chains:options.chains,sweeps:options.sweeps,seed:options.seed,clearance:options.clearance,onProgress:options.onProgress});
+  const sa=options.gpuSA
+    ? await options.gpuSA.run(problem,first.layout,{chains:options.chains,sweeps:options.sweeps,seed:options.seed,clearance:options.clearance,onProgress:options.onProgress,signal:options.signal})
+    : await runParallelSA(problem,first.layout,{chains:options.chains,sweeps:options.sweeps,seed:options.seed,clearance:options.clearance,onProgress:options.onProgress});
   options.onProgress?.({stage:'refine',metrics:sa.metrics});
   const final=continuousRefine(problem,sa.layout,{iterations:options.refineIterations??30,clearance:options.clearance});
-  const best=final.metrics.score<=sa.metrics.score?final:sa;
-  return {layout:best.layout,metrics:best.metrics,initial:evaluateLayout(problem,initial,options.clearance),elapsedMs:performance.now()-started,problem};
+  const candidates=[first,sa,final];if(initialMetrics.legal)candidates.push({layout:initial,metrics:initialMetrics});
+  const best=candidates.reduce((a,b)=>b.metrics.legal&&b.metrics.score<a.metrics.score?b:a);
+  return {layout:best.layout,metrics:best.metrics,initial:initialMetrics,elapsedMs:performance.now()-started,problem,saBackend:sa.gpu?'gpu':'cpu',saChains:sa.chainsUsed??options.chains,saStateBytes:sa.stateBytes??0};
 }
 
 export function scrambleLayout(problem,input,seed=0xabad1dea,moves=problem.n*3){

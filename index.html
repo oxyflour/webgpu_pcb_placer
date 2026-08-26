@@ -54,14 +54,14 @@
       </section>
 
       <section>
-        <h2>Hybrid Optimization MVP</h2>
-        <label>Parallel SA chains <span id="hybridChainVal">8</span>
-          <input id="hybridChains" type="range" min="1" max="16" value="8" />
+        <h2>Hybrid Optimization · WebGPU SA</h2>
+        <label>GPU SA workgroups <span id="hybridChainVal">2,048</span>
+          <input id="hybridChains" type="range" min="256" max="4096" step="256" value="2048" />
         </label>
         <label>SA sweeps <span id="hybridSweepVal">120</span>
           <input id="hybridSweeps" type="range" min="20" max="400" step="20" value="120" />
         </label>
-        <button id="hybridBtn" class="wide" disabled>运行 Hybrid</button>
+        <label class="toggle"><input id="hybridEnabled" type="checkbox" disabled /><span>持续运行 Hybrid</span></label>
         <div id="hybridStatus" class="small">请选择不超过 250 个 footprint 的设计。</div>
       </section>
 
@@ -119,6 +119,6 @@
     </main>
   </div>
 
-  <script type="module" src="./src/main.js?v=8"></script>
+  <script type="module" src="./src/main.js?v=15"></script>
 </body>
 </html>

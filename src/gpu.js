@@ -548,6 +548,7 @@ export class GPUPlacer {
 
   resetPositions(){
     if(!this.design)return;
+    this.designGeneration++;
     this.design.footprints.forEach((f,i)=>{const p=this.design.originalPositions[i];f.x=p.x;f.y=p.y;f.rot=p.rot;f.fixed=p.fixed;});
     this.device.queue.writeBuffer(this.fpBuffer,0,packFootprints(this.design)); this.dragged=-1; this._writeParams();
     const encoder=this.device.createCommandEncoder({label:'reset layout analysis'});
@@ -557,6 +558,7 @@ export class GPUPlacer {
 
   applyLayout(layout){
     if(!this.design||!layout?.x||layout.x.length!==this.design.footprints.length)throw new Error('布局结果与当前设计不匹配。');
+    this.designGeneration++;
     this.design.footprints.forEach((f,i)=>{const x=Number(layout.x[i]),y=Number(layout.y[i]),rot=Number(layout.rot?.[i]??f.rot);if(Number.isFinite(x)&&Number.isFinite(y)){f.x=x;f.y=y;}if(Number.isFinite(rot))f.rot=rot;});
     this.device.queue.writeBuffer(this.fpBuffer,0,packFootprints(this.design));this.dragged=-1;this._writeParams();
     const encoder=this.device.createCommandEncoder({label:'apply hybrid layout'});this.encodeAnalysis(encoder);this.device.queue.submit([encoder.finish()]);

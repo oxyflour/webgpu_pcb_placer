@@ -1,11 +1,13 @@
 import {parseKicadPCB, makeStressDesign} from './kicad.js';
 import {parseOdbArchive} from './odb.js';
-import {GPUPlacer} from './gpu.js?v=8';
+import {GPUPlacer} from './gpu.js?v=10';
 import {runHybridOptimization} from './hybrid.js';
+import {GPUParallelSA} from './gpu-sa.js';
 
 const $ = s => document.querySelector(s);
 const canvas=$('#gpuCanvas'), badge=$('#webgpuBadge'), errorPanel=$('#errorPanel');
-let placer=null, design=null, selected=-1, raf=0;
+let placer=null,gpuSA=null,design=null,selected=-1,raf=0;
+let hybridLoopActive=false,hybridAbort=null,hybridCycle=0;
 let interaction={mode:null,pointerId:null,startX:0,startY:0,panX:0,panY:0};
 
 function showError(err){
@@ -13,6 +15,11 @@ function showError(err){
 }
 function clearError(){errorPanel.hidden=true;errorPanel.textContent='';}
 function fmt(v,d=1){return Number.isFinite(v)?v.toLocaleString(undefined,{maximumFractionDigits:d}):'—';}
+
+function stopHybrid(message=''){
+  const control=$('#hybridEnabled'),wasRunning=hybridLoopActive||control.checked;control.checked=false;hybridAbort?.abort();
+  if(message&&wasRunning)$('#hybridStatus').textContent=message;
+}
 
 function updateDesignUI(d){
   design=d; selected=-1; $('#designName').textContent=d.name; $('#selection').textContent='未选择器件';
@@ -26,8 +33,8 @@ function updateDesignUI(d){
     chip.textContent=`${layer.name} · ${count.toLocaleString()}`;return chip;
   }));
   $('#mHpwl').textContent='…'; $('#mOverlap').textContent='…'; $('#mOverflow').textContent='…';
-  $('#hybridBtn').disabled=d.footprints.length>250;
-  $('#hybridStatus').textContent=d.footprints.length>250?'Hybrid MVP 当前限 250 个 footprint；请选择仓库测试板。':'已就绪：连续优化 → Legalizer → 并行 SA → 精修。';
+  $('#hybridEnabled').disabled=d.footprints.length>250;
+  $('#hybridStatus').textContent=d.footprints.length>250?'Hybrid MVP 当前限 250 个 footprint；请选择仓库测试板。':'已就绪：连续优化 → Legalizer → WebGPU 并行 SA → 精修。';
 }
 function updateSelection(){
   if(!design||selected<0){$('#selection').textContent='未选择器件';return;}
@@ -57,6 +64,7 @@ canvas.addEventListener('pointerdown',e=>{
   if(e.button!==0)return;
   const [wx,wy]=screenToWorld(e.clientX,e.clientY), hit=pickFootprint(wx,wy); selected=hit;updateSelection();
   if(hit>=0){
+    stopHybrid('手动拖动已停止持续 Hybrid。');
     if(design.footprints[hit].fixed){$('#selection').textContent+=' · 按 F 解锁后可拖动';return;}
     interaction.mode='drag'; placer.setDrag(hit,[wx,wy]); design.footprints[hit].x=wx;design.footprints[hit].y=wy;
   }
@@ -84,8 +92,8 @@ canvas.addEventListener('wheel',e=>{
 
 window.addEventListener('keydown',e=>{
   if(!placer)return;
-  if(e.code==='Space'){e.preventDefault();placer.paused=!placer.paused;$('#pauseBtn').textContent=placer.paused?'继续':'暂停';}
-  if((e.key==='f'||e.key==='F')&&design&&selected>=0){const f=design.footprints[selected];placer.setFixed(selected,!f.fixed);updateSelection();}
+  if(e.code==='Space'){e.preventDefault();stopHybrid('已切换到实时 GPU 优化。');placer.paused=!placer.paused;$('#pauseBtn').textContent=placer.paused?'继续':'暂停';}
+  if((e.key==='f'||e.key==='F')&&design&&selected>=0){stopHybrid('约束修改已停止持续 Hybrid。');const f=design.footprints[selected];placer.setFixed(selected,!f.fixed);updateSelection();}
 });
 
 function bindSlider(id,valId,key,parse=Number,event='input'){
@@ -94,19 +102,20 @@ function bindSlider(id,valId,key,parse=Number,event='input'){
 $('#iterations').addEventListener('input',e=>{const v=Number(e.target.value);$('#iterVal').textContent=v;placer?.setIterations(v);});$('#iterVal').textContent=$('#iterations').value;
 bindSlider('#wireWeight','#wireVal','wire');bindSlider('#overlapWeight','#overlapVal','overlap');bindSlider('#boundaryWeight','#boundaryVal','boundary');bindSlider('#maxStep','#stepVal','maxStep');
 const grid=$('#gridCell'); const gridDisplay=()=>$('#gridVal').textContent=grid.value;grid.addEventListener('input',gridDisplay);grid.addEventListener('change',()=>placer?.setGridCell(Number(grid.value)));gridDisplay();
-for(const [input,output] of [['#hybridChains','#hybridChainVal'],['#hybridSweeps','#hybridSweepVal']])$(input).addEventListener('input',()=>$(output).textContent=$(input).value);
+for(const [input,output] of [['#hybridChains','#hybridChainVal'],['#hybridSweeps','#hybridSweepVal']])$(input).addEventListener('input',()=>$(output).textContent=Number($(input).value).toLocaleString());
 
 $('#fitBtn').addEventListener('click',()=>placer?.fitView());
-$('#pauseBtn').addEventListener('click',()=>{if(!placer)return;placer.paused=!placer.paused;$('#pauseBtn').textContent=placer.paused?'继续':'暂停';});
+$('#pauseBtn').addEventListener('click',()=>{if(!placer)return;stopHybrid('已切换到实时 GPU 优化。');placer.paused=!placer.paused;$('#pauseBtn').textContent=placer.paused?'继续':'暂停';});
 $('#resetBtn').addEventListener('click',()=>{
   if(!placer)return;
+  stopHybrid('已重置并停止持续 Hybrid。');
   placer.resetPositions();placer.fitView();placer.paused=true;
   $('#pauseBtn').textContent='开始优化';
   $('#loadStatus').textContent=(design?.source==='kicad'||design?.source==='odb')?'已恢复文件中的初始 layout；尚未优化。':'已恢复初始 layout；尚未优化。';
 });
 
 async function loadDesign(d,status=''){
-  clearError();updateDesignUI(d);placer.loadDesign(d);placer.setIterations(Number($('#iterations').value));
+  stopHybrid();hybridCycle=0;clearError();updateDesignUI(d);placer.loadDesign(d);placer.setIterations(Number($('#iterations').value));
   const imported=d.source==='kicad'||d.source==='odb';
   placer.paused=imported;
   $('#pauseBtn').textContent=imported?'开始优化':'暂停';
@@ -143,18 +152,35 @@ $('#exportBtn').addEventListener('click',async()=>{
   const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=(design.name.replace(/[^a-z0-9_-]+/gi,'_')||'placement')+'.placement.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 
-$('#hybridBtn').addEventListener('click',async()=>{
-  if(!placer||!design)return;const button=$('#hybridBtn'),status=$('#hybridStatus');button.disabled=true;placer.paused=true;$('#pauseBtn').textContent='开始优化';
+async function runHybridLoop(controller,cycleDesign){
+  const control=$('#hybridEnabled'),status=$('#hybridStatus');hybridLoopActive=true;placer.paused=true;$('#pauseBtn').textContent='开始优化';$('#pauseBtn').disabled=true;
   try{
-    await placer.readback();
-    const result=await runHybridOptimization(design,{chains:Number($('#hybridChains').value),sweeps:Number($('#hybridSweeps').value),seed:0x51a51a,onProgress:p=>{
-      if(p.stage==='sa')status.textContent=`SA ${p.sweep}/${p.sweeps} · best ${fmt(p.best.wirelength,1)} mm · accept ${fmt(p.acceptance*100,1)}%`;
-      else status.textContent=p.stage==='continuous'?'连续优化…':p.stage==='legalize'?'Legalizer…':'最终精修…';
-    }});
-    placer.applyLayout(result.layout);
-    status.textContent=`完成 ${fmt(result.elapsedMs,0)} ms · ${fmt(result.initial.wirelength,1)} → ${fmt(result.metrics.wirelength,1)} mm · ${result.metrics.overlaps} overlap`;
-  }catch(err){showError(err);status.textContent=`Hybrid 失败：${err.message}`;}
-  finally{button.disabled=design.footprints.length>250;}
+    while(control.checked&&!controller.signal.aborted&&design===cycleDesign){
+      const cycle=++hybridCycle;await placer.readback();if(controller.signal.aborted||design!==cycleDesign)break;
+      const result=await runHybridOptimization(cycleDesign,{gpuSA,signal:controller.signal,chains:Number($('#hybridChains').value),sweeps:Number($('#hybridSweeps').value),seed:(0x51a51a^(cycle*0x9e3779b9))>>>0,onProgress:p=>{
+        if(controller.signal.aborted||design!==cycleDesign)return;
+        if(p.stage==='sa')status.textContent=`第 ${cycle} 轮 · ${fmt(p.chains,0)} WG × 64 lanes · GPU SA ${p.sweep}/${p.sweeps} · best ${fmt(p.best.wirelength,1)} mm · accept ${fmt(p.acceptance*100,1)}%`;
+        else status.textContent=`第 ${cycle} 轮 · ${p.stage==='continuous'?'连续优化…':p.stage==='legalize'?'Legalizer…':'最终精修…'}`;
+      }});
+      if(controller.signal.aborted||design!==cycleDesign)break;placer.applyLayout(result.layout);
+      status.textContent=`持续运行 · 第 ${cycle} 轮 · ${fmt(result.saChains,0)} WG × 64 lanes / ${fmt(result.saStateBytes/1048576,1)} MB · ${fmt(result.initial.wirelength,1)} → ${fmt(result.metrics.wirelength,1)} mm · ${fmt(result.elapsedMs,0)} ms · ${result.metrics.overlaps} overlap`;
+      await new Promise(resolve=>setTimeout(resolve,0));
+    }
+  }catch(err){if(err?.name!=='AbortError'){control.checked=false;showError(err);status.textContent=`Hybrid 失败：${err.message}`;}}
+  finally{
+    hybridLoopActive=false;if(hybridAbort===controller)hybridAbort=null;$('#pauseBtn').disabled=false;
+    if(control.checked&&design===cycleDesign)startHybridLoop();else if(!control.checked&&design===cycleDesign&&status.textContent==='正在停止持续 Hybrid…')status.textContent='持续 Hybrid 已停止。';
+  }
+}
+
+function startHybridLoop(){
+  const control=$('#hybridEnabled');if(!control.checked||!placer||!gpuSA||!design)return;
+  if(hybridLoopActive){hybridAbort?.abort();return;}
+  clearError();hybridAbort=new AbortController();void runHybridLoop(hybridAbort,design);
+}
+
+$('#hybridEnabled').addEventListener('change',()=>{
+  if($('#hybridEnabled').checked)startHybridLoop();else{hybridAbort?.abort();$('#hybridStatus').textContent='正在停止持续 Hybrid…';}
 });
 
 async function boot(){
@@ -164,7 +190,7 @@ async function boot(){
       onFrame:s=>{$('#mFps').textContent=fmt(s.fps,1);$('#mIterRate').textContent=fmt(s.iterRate,0);},
       onStats:s=>{$('#mHpwl').textContent=fmt(s.hpwl,1)+' mm';$('#mOverlap').textContent=fmt(s.overlap,0);$('#mOverflow').textContent=fmt(s.overflow,0);updateSelection();},
     });
-    const {adapter,device}=await placer.init();badge.classList.add('ok');
+    const {adapter,device}=await placer.init();gpuSA=new GPUParallelSA(device);await gpuSA.ready;badge.classList.add('ok');
     const info=adapter.info||{};badge.textContent=`WebGPU ✓ ${info.vendor||''} ${info.architecture||''}`.trim();
     const lim=device.limits;$('#loadStatus').textContent=`WebGPU ready · storage binding ≤ ${(Number(lim.maxStorageBufferBindingSize)/1048576).toFixed(0)} MB`;
     resize();loadDesign(makeStressDesign(2000),'默认 2k stress case 已载入；也可打开真实 .kicad_pcb。');

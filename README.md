@@ -12,7 +12,13 @@
 continuous refinement → legalization → parallel SA → refinement
 ```
 
-当前版本先用 JavaScript 参考实现验证算法正确性和 benchmark 方法，布局结果直接写回 WebGPU buffer 渲染与分析。SA 支持 translate / swap / rotate、多温度并行 chain 和 Metropolis acceptance；Legalizer 使用旋转矩形 SAT、复杂板框/孔洞检查与迭代分离。后续将根据 benchmark 热点把 chain evaluation 和 proposal acceptance 批量迁移到 WebGPU compute kernel。
+浏览器版本的 SA 已在 WebGPU compute shader 中执行。每条 chain 由独立 GPU invocation 维护状态，translate / swap / rotate proposal、旋转矩形碰撞、板框采样、pin-aware Manhattan wirelength、Metropolis acceptance 和 RNG 都留在 GPU buffer 中；JavaScript 只按批次调度并低频读取 chain 状态。Legalizer 与连续精修目前仍使用 JavaScript，最终布局直接写回主 WebGPU placer buffer 渲染与分析。
+
+默认启动 `2,048` 条独立 chain，每条 chain 使用一个 64-lane workgroup（共 131,072 个 shader invocation）；UI 可提高到 `4,096`。workgroup 内并行检查碰撞，HPWL 使用器件 incident-link 表做增量更新，热循环没有设备级全局原子计数。整个 SA dispatch 结束后才回读 score/acceptance，并仅将 GPU score 最好的 16 个候选布局拷回 CPU 做严格 Legalizer 复核。实际 chain 数会根据设备的 storage-buffer 和 dispatch 限制自动裁剪。
+
+勾选侧栏的 **持续运行 Hybrid** 后，优化器会从上一轮最佳合法布局继续执行下一轮，直到取消勾选。每轮只在结果不劣于输入布局时写回，因此持续运行不会因为高温 SA 接受较差 proposal 而回退。手动拖动、修改固定约束、重置或切换设计会自动停止该循环。
+
+命令行 benchmark 没有浏览器 WebGPU device，因此保留同算法的 CPU fallback，用于确定性回归和 CPU/GPU 质量对照。
 
 侧栏的 `Repo 34 / 67 / 87` 会直接载入仓库中的三块真实 KiCad 测试板。命令行回归和基准：
 
